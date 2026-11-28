@@ -78,7 +78,7 @@ const ACCEPTED_FILE_TYPES = {
 };
 
 const FileUpload = () => {
-  const { setUploadedFile, setFileContent, setFileType, setIsProcessing } = useFile();
+  const { setUploadedFile, setFileContent, setFileType, setDocId, setIsProcessing } = useFile();
   const [file, setFile] = useState(null);
   const [uploading, setUploading] = useState(false);
   const [uploadStatus, setUploadStatus] = useState(null);
@@ -142,6 +142,7 @@ const FileUpload = () => {
         setUploadedFile(file);
         setFileContent(response.data.content);  // Store the full content
         setFileType(file.type);
+        setDocId(response.data.doc_id);
         
         // Navigate to chat after successful upload
         setTimeout(() => {

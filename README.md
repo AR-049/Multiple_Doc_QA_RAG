@@ -214,3 +214,41 @@ For Windows users, run the included script to add Pandoc to your PATH:
 ```
 add_pandoc_to_path.bat
 ```
+
+
+## RAG implementation
+
+This version implements a simple Retrieval-Augmented Generation flow:
+
+1. The upload endpoint extracts text from the supported document format.
+2. `RecursiveCharacterTextSplitter` creates overlapping chunks (1,000 characters, 150 overlap).
+3. HuggingFace `all-MiniLM-L6-v2` creates local embeddings.
+4. FAISS stores the vectors in an in-memory index for the uploaded document.
+5. On each question, LangGraph retrieves the four most relevant chunks.
+6. LangChain builds a grounded prompt and sends the retrieved context to Groq's Llama 3.1 8B Instant model.
+7. The answer includes source document/page labels when available.
+
+### Backend setup
+
+Python 3.10 or 3.11 is recommended for compatibility with the ML dependencies.
+
+```powershell
+python -m venv venv
+.\\venv\\Scripts\\Activate.ps1
+pip install -r requirements.txt
+```
+
+Create a `.env` file in the project root:
+
+```env
+GROQ_API_KEY=your_groq_api_key
+```
+
+Run the backend with `python main.py`. The HuggingFace embedding model downloads the first time the backend initializes and runs locally on CPU. Groq is used for answer generation.
+
+### Current scope and notes
+
+- The existing frontend uploads one document at a time.
+- FAISS indexes are held in backend memory. Restarting the backend clears them, so upload the document again after a restart.
+- This is a simple single-process implementation; persistent vector storage and per-user access controls are needed before multi-user deployment.
+- Scanned PDFs without extractable text still need OCR; the current PDF processor does not provide OCR.

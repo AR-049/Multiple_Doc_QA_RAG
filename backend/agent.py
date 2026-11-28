@@ -1,269 +1,169 @@
-from typing import Dict, Any
-from langchain_groq import ChatGroq
-from langchain_core.prompts import ChatPromptTemplate
-from langgraph.graph import StateGraph, END
-import traceback
 import os
+import traceback
+import uuid
+from typing import Optional
+
 from dotenv import load_dotenv
+from langchain_groq import ChatGroq
+from langchain_core.documents import Document as LangChainDocument
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_community.vectorstores import FAISS
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langgraph.graph import StateGraph, END
 
 from .processors import DocumentProcessor
 from .schema import AgentState
 
-# Load environment variables
 load_dotenv()
 
-def build_qa_graph() -> StateGraph:
-    """
-    Build the LangGraph workflow for document QA.
-    
-    The graph has two nodes:
-    1. process_document: Extracts text from various document formats
-    2. answer_question: Generates an answer to the user's question
-    
-    Returns:
-        A compiled StateGraph
-    """
-    # Create the graph with our state
-    workflow = StateGraph(AgentState)
-    
-    # Add the document processing node
-    workflow.add_node("process_document", DocumentProcessor.process_document)
-    
-    # Add the answer generation node
-    workflow.add_node("answer_question", answer_question)
-    
-    # Define the edges
-    workflow.add_edge("process_document", "answer_question")
-    workflow.add_edge("answer_question", END)
-    
-    # Set the entry point
-    workflow.set_entry_point("process_document")
-    
-    # Compile the graph
-    return workflow.compile()
-
-
-def answer_question(state: AgentState) -> AgentState:
-    """
-    Generate an answer to the user's question based on processed documents.
-    
-    Args:
-        state: The current agent state containing documents and question
-        
-    Returns:
-        Updated state with the answer
-    """
-    try:
-        # Check if we have documents
-        documents = state.get("documents", [])
-        if not documents:
-            return {
-                **state, 
-                "answer": "I don't have any document content to analyze. Please upload a document first."
-            }
-
-        # Extract content from documents
-        content = ""
-        file_type = "unknown"
-        
-        # Get content from all documents
-        for doc in documents:
-            content += doc.page_content + "\n\n"
-            # Try to get file type from metadata
-            if not file_type or file_type == "unknown":
-                file_type = doc.metadata.get("file_type", file_type)
-        
-        if not content.strip():
-            return {
-                **state,
-                "answer": "The document appears to be empty or contains no extractable text content. Please try uploading a different document format or check if the document contains actual text content that can be extracted."
-            }
-            
-        # Print content preview for debugging
-        content_preview = content[:200].replace('\n', ' ') + '...'
-        print(f"Document content preview: {content_preview}")
-        print(f"Total content length: {len(content)} characters")
-        
-        # Initialize Groq language model
-        llm = ChatGroq(
-            model="llama-3.1-8b-instant",
-            api_key=os.getenv("GROQ_API_KEY")
-        )
-        
-        # Check if API key is available
-        if not os.getenv("GROQ_API_KEY"):
-            print("WARNING: GROQ_API_KEY environment variable not set")
-            return {
-                **state,
-                "answer": "API key not configured. Please set the GROQ_API_KEY environment variable."
-            }
-            
-        # Check if we're just requesting the raw content
-        if state.get("question", "").lower().strip() in [
-            "simply return the raw content of this document without any analysis or summary.",
-            "raw content", 
-            "show content", 
-            "extract content"
-        ]:
-            print("Returning raw document content as requested")
-            return {
-                **state,
-                "answer": content[:8000] if len(content) > 8000 else content
-            }
-        
-        # Build system prompt based on file type
-        file_type_desc = "document"
-        
-        if "excel" in file_type:
-            file_type_desc = "Excel spreadsheet"
-        elif "word" in file_type:
-            file_type_desc = "Word document"
-        elif "pdf" in file_type:
-            file_type_desc = "PDF document"
-        elif "text" in file_type:
-            file_type_desc = "text file"
-        elif "powerpoint" in file_type:
-            file_type_desc = "PowerPoint presentation"
-        
-        # Create prompt template with file type context
-        system_prompt = f"""You are a document analysis assistant specialized in answering questions about {file_type_desc}s.
-        Your task is to analyze the provided document content and answer questions about it EXACTLY as it appears in the document.
-        Follow these rules strictly:
-        1. ONLY use information that is EXPLICITLY contained in the document content
-        2. If the answer cannot be found in the document, politely explain that you don't see that specific information in the current document, then try to be helpful by suggesting related information from the document that might be relevant or suggesting how the user might rephrase their question
-        3. Be precise and specific in your answers, quoting directly from the text when possible
-        4. For numerical data, provide exact values as they appear in the document
-        5. If a question asks for information about a person or topic that's in the document, list all available details from the document
-        6. Do NOT make assumptions, inferences, or provide information not present in the document
-        7. For questions that are related to the document but where the exact answer isn't directly stated, explain what relevant information IS available in the document
-        8. NEVER respond with "I cannot find any information about X in the document" and stop there - always try to provide the most relevant information that IS available
-        9. If the document contains complex data (such as tables or numbers), make sure to convey this information clearly and accurately
-        10. Assume the user has not seen the document content, so provide COMPLETE information"""
-        
-        print(f"Document content length: {len(content)} characters")
-        # Ensure we're not truncating content too severely by increasing the character limit
-        content_for_context = content[:25000] if len(content) > 25000 else content
-        
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", system_prompt),
-            ("human", "Document Content:\n\n{context}\n\nQuestion: {question}\n\nPlease provide a precise answer based only on the document content above."),
-        ])
-        
-        # Create chain
-        chain = prompt | llm
-        
-        # Generate answer
-        response = chain.invoke({
-            "context": content_for_context,
-            "question": state["question"]
-        })
-        
-        return {**state, "answer": response.content}
-        
-    except Exception as e:
-        print(f"Error generating answer: {str(e)}")
-        print("Full traceback:")
-        print(traceback.format_exc())
-        
-        # Provide more specific error message for common issues
-        error_message = str(e)
-        if "openpyxl" in error_message.lower():
-            return {
-                **state, 
-                "answer": "I encountered an error while processing your Excel file. The server is missing the 'openpyxl' package which is required for Excel support. Please contact the administrator to install this package by running: pip install openpyxl"
-            }
-        elif "xlrd" in error_message.lower():
-            return {
-                **state, 
-                "answer": "I encountered an error while processing your Excel file. The server is missing packages required for Excel support. Please contact the administrator to install the necessary packages by running: pip install openpyxl xlrd"
-            }
-        elif "excel" in error_message.lower():
-            return {
-                **state, 
-                "answer": "I encountered an error while processing your Excel file. Please make sure your Excel file is not password-protected or corrupted. The specific error was: " + error_message
-            }
-        elif "pandoc" in error_message.lower():
-            return {
-                **state, 
-                "answer": "I encountered an error while processing your PowerPoint file. The server is missing Pandoc which is required for PowerPoint support. Pandoc is not a Python package but a separate program that needs to be installed on the system. Please ask the administrator to install Pandoc from https://pandoc.org/installing.html"
-            }
-        elif "powerpoint" in error_message.lower():
-            return {
-                **state, 
-                "answer": "I encountered an error while processing your PowerPoint file. Please make sure your PowerPoint file is not password-protected or corrupted. The specific error was: " + error_message
-            }
-        
-        return {
-            **state, 
-            "answer": f"I apologize, but I encountered an error while processing your question: {str(e)}"
-        }
+EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+CHUNK_SIZE = 1000
+CHUNK_OVERLAP = 150
+RETRIEVAL_K = 4
 
 
 class DocumentQAAgent:
-    """
-    Main agent class that processes documents and answers questions.
-    Uses LangGraph for workflow orchestration.
-    """
-    
+    """Simple RAG agent: chunk -> embed -> FAISS -> retrieve -> Groq answer."""
+
     def __init__(self):
-        # Compile the graph once during initialization
-        self.graph = build_qa_graph()
-    
-    def run(self, question: str, file_path: str = None, pre_processed_content: str = None) -> str:
-        """
-        Run the document QA agent with either a file path or pre-processed content.
-        
-        Args:
-            question: The question to answer
-            file_path: Path to document file (optional if pre_processed_content is provided)
-            pre_processed_content: Pre-processed text content (optional if file_path is provided)
-            
-        Returns:
-            The answer generated by the agent
-        """
-        if not file_path and not pre_processed_content:
-            return "No document provided. Please provide either a file path or pre-processed content."
-        
-        # Create initial state
-        initial_state: AgentState = {
-            "question": question
-        }
-        
-        # Add either file path or pre-processed content, but not both
-        if pre_processed_content:
-            print(f"Running agent with pre-processed content ({len(pre_processed_content)} chars)")
-            # Validate content length
-            if len(pre_processed_content) < 10:
-                return "The provided document content is too short or empty. Please upload a valid document."
-                
-            initial_state["pre_processed_content"] = pre_processed_content
-        elif file_path:
-            print(f"Running agent with file: {file_path}")
-            # Check if file exists
-            if not os.path.exists(file_path):
-                return f"File not found: {file_path}. Please upload a valid document."
-                
-            initial_state["file_path"] = file_path
-        
+        self.embeddings = HuggingFaceEmbeddings(
+            model_name=EMBEDDING_MODEL_NAME,
+            model_kwargs={"device": "cpu"},
+            encode_kwargs={"normalize_embeddings": True},
+        )
+        self.vector_stores = {}
+        self.graph = self._build_qa_graph()
+
+    def index_documents(self, documents, doc_id: Optional[str] = None,
+                        source_name: str = "uploaded document") -> dict:
+        """Split extracted text, create embeddings, and store vectors in FAISS."""
+        if not documents:
+            raise ValueError("No document text was extracted.")
+
+        doc_id = doc_id or str(uuid.uuid4())
+        splitter = RecursiveCharacterTextSplitter(
+            chunk_size=CHUNK_SIZE,
+            chunk_overlap=CHUNK_OVERLAP,
+            separators=["\n\n", "\n", ". ", " ", ""],
+        )
+
+        source_documents = []
+        for document in documents:
+            text = document.page_content if hasattr(document, "page_content") else str(document)
+            if not text or not text.strip():
+                continue
+            metadata = dict(getattr(document, "metadata", {}) or {})
+            metadata["source"] = source_name
+            source_documents.append(LangChainDocument(page_content=text, metadata=metadata))
+
+        chunks = splitter.split_documents(source_documents)
+        if not chunks:
+            raise ValueError("The uploaded document did not contain text that could be indexed.")
+
+        self.vector_stores[doc_id] = FAISS.from_documents(chunks, self.embeddings)
+        return {"doc_id": doc_id, "chunks_created": len(chunks)}
+
+    def _build_qa_graph(self):
+        workflow = StateGraph(AgentState)
+        workflow.add_node("retrieve_documents", self._retrieve_documents)
+        workflow.add_node("answer_question", self._answer_question)
+        workflow.add_edge("retrieve_documents", "answer_question")
+        workflow.add_edge("answer_question", END)
+        workflow.set_entry_point("retrieve_documents")
+        return workflow.compile()
+
+    def _retrieve_documents(self, state: AgentState) -> AgentState:
+        """Retrieve the four most relevant chunks from the document's FAISS index."""
+        vector_store = self.vector_stores.get(state.get("doc_id"))
+        if vector_store is None:
+            return {
+                **state,
+                "error": "Document index not found. Please upload the document again.",
+                "retrieved_documents": [],
+            }
+        docs = vector_store.similarity_search(state.get("question", ""), k=RETRIEVAL_K)
+        return {**state, "retrieved_documents": docs}
+
+    def _answer_question(self, state: AgentState) -> AgentState:
+        """Answer using retrieved context only."""
         try:
-            # Invoke the graph with the configured state
-            config = {"recursion_limit": 50}
-            result = self.graph.invoke(initial_state, config)
-            
-            # Check for errors in the result
-            if "error" in result:
-                print(f"Error reported in graph result: {result['error']}")
-                return f"Error processing document: {result['error']}"
-            
-            # Extract and return the answer
-            answer = result.get("answer")
-            if not answer:
-                return "No answer could be generated. Please try rephrasing your question or upload a different document."
-            
-            return answer
-            
-        except Exception as e:
-            print(f"Error in DocumentQAAgent.run(): {str(e)}")
-            print("Full traceback:")
+            if state.get("error"):
+                return {**state, "answer": state["error"]}
+
+            docs = state.get("retrieved_documents", [])
+            if not docs:
+                return {**state, "answer": "I couldn't find relevant information in the uploaded document."}
+
+            if not os.getenv("GROQ_API_KEY"):
+                return {**state, "answer": "GROQ_API_KEY is not configured. Add it to the backend .env file."}
+
+            context_parts, sources = [], []
+            for doc in docs:
+                metadata = doc.metadata or {}
+                source = metadata.get("source", "uploaded document")
+                page = metadata.get("page")
+                label = f"{source}, page {page}" if page else source
+                context_parts.append(f"[Source: {label}]\n{doc.page_content}")
+                if label not in sources:
+                    sources.append(label)
+
+            prompt = ChatPromptTemplate.from_messages([
+                ("system", """You are a document question-answering assistant.
+Use ONLY the retrieved context to answer. If the answer is not present, say you
+could not find it in the uploaded document. Do not guess or use outside knowledge.
+Cite source labels supplied in the context, for example [Source: policy.pdf, page 2].
+Keep the answer clear and concise.
+
+Retrieved context:
+{context}"""),
+                ("human", "{question}"),
+            ])
+            llm = ChatGroq(
+                model="llama-3.1-8b-instant",
+                api_key=os.getenv("GROQ_API_KEY"),
+                temperature=0,
+            )
+            response = (prompt | llm).invoke({
+                "context": "\n\n---\n\n".join(context_parts),
+                "question": state.get("question", ""),
+            })
+            answer = response.content
+            if sources:
+                answer += "\n\n**Retrieved sources:** " + "; ".join(sources)
+            return {**state, "answer": answer}
+
+        except Exception as exc:
+            print(f"Error generating RAG answer: {exc}")
             print(traceback.format_exc())
-            return f"An error occurred while processing your request: {str(e)}" 
+            return {**state, "answer": f"An error occurred while generating the answer: {exc}"}
+
+    def run(self, question: str, doc_id: Optional[str] = None,
+            file_path: Optional[str] = None,
+            pre_processed_content: Optional[str] = None) -> str:
+        """Run the LangGraph RAG workflow. Legacy arguments remain supported."""
+        try:
+            if not doc_id:
+                if pre_processed_content:
+                    from .schema import Document
+                    docs = [Document(page_content=pre_processed_content, metadata={"file_type": "text"})]
+                    source_name = "uploaded document"
+                elif file_path and os.path.exists(file_path):
+                    result = DocumentProcessor.process_document({"file_path": file_path})
+                    if result.get("error"):
+                        return result["error"]
+                    docs = result.get("documents", [])
+                    source_name = os.path.basename(file_path)
+                else:
+                    return "No document provided. Please upload a document first."
+                doc_id = self.index_documents(docs, source_name=source_name)["doc_id"]
+
+            result = self.graph.invoke(
+                {"question": question, "doc_id": doc_id},
+                {"recursion_limit": 20},
+            )
+            return result.get("answer", "No answer could be generated.")
+        except Exception as exc:
+            print(f"Error in DocumentQAAgent.run(): {exc}")
+            print(traceback.format_exc())
+            return f"An error occurred while processing your request: {exc}"

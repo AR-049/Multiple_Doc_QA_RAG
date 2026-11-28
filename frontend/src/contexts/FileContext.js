@@ -8,6 +8,7 @@ export const FileProvider = ({ children }) => {
   const [uploadedFile, setUploadedFile] = useState(null);
   const [fileContent, setFileContent] = useState(null);
   const [fileType, setFileType] = useState(null);
+  const [docId, setDocId] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [chatHistory, setChatHistory] = useState([]);
 
@@ -15,6 +16,7 @@ export const FileProvider = ({ children }) => {
     setUploadedFile(null);
     setFileContent(null);
     setFileType(null);
+    setDocId(null);
     setChatHistory([]);
   };
 
@@ -29,6 +31,8 @@ export const FileProvider = ({ children }) => {
     setFileContent,
     fileType,
     setFileType,
+    docId,
+    setDocId,
     isProcessing,
     setIsProcessing,
     chatHistory,

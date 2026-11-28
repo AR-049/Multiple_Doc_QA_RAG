@@ -20,6 +20,8 @@ class AgentState(TypedDict, total=False):
     metadata: Dict[str, Any]  # Document metadata
     answer: str  # Final answer to return to user
     error: Optional[str]  # Error message if processing failed
+    doc_id: Optional[str]  # Identifier for the uploaded document FAISS index
+    retrieved_documents: List[Any]  # Relevant chunks returned by vector search
 
 
 class QuestionRequest(BaseModel):
@@ -35,6 +37,8 @@ class UploadResponse(BaseModel):
     filename: str
     content_preview: str
     content: str
+    doc_id: str = ""
+    chunks_created: int = 0
 
 
 class ChatResponse(BaseModel):

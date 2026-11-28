@@ -65,7 +65,7 @@ const dotVariants = {
 const Chat = () => {
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down('sm'));
-  const { uploadedFile, fileContent, fileType, chatHistory, addMessageToHistory, clearFile } = useFile();
+  const { uploadedFile, fileContent, fileType, docId, chatHistory, addMessageToHistory, clearFile } = useFile();
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -116,7 +116,8 @@ const Chat = () => {
         file_info: fileContent ? {
           name: uploadedFile?.name || 'document',
           type: fileType || 'application/octet-stream',
-          content: fileContent
+          content: fileContent,
+          doc_id: docId
         } : null
       };
       

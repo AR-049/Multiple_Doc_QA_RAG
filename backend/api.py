@@ -8,9 +8,11 @@ import shutil
 import tempfile
 import time
 import traceback
+import uuid
 
 from .schema import QuestionRequest, UploadResponse, ChatResponse
 from .agent import DocumentQAAgent
+from .processors import DocumentProcessor
 
 # Create FastAPI app
 app = FastAPI(
@@ -81,80 +83,43 @@ async def upload_file(file: UploadFile = File(...)):
         print("Processing document...")
         
         try:
-            # For document extraction, we use a simple question that doesn't analyze
-            # This ensures we get the raw content rather than a summary or analysis
-            result = agent.run(
-                file_path=file_path, 
-                question="Simply return the raw content of this document without any analysis or summary."
+            # Extract text directly; no LLM call is needed during upload.
+            process_result = DocumentProcessor.process_document({"file_path": file_path})
+            if process_result.get("error"):
+                raise ValueError(process_result["error"])
+
+            documents = process_result.get("documents", [])
+            content = "\n\n".join(
+                doc.page_content for doc in documents if doc.page_content.strip()
             )
-            
-            # Verify we got actual content
-            if not result or len(result) < 20:
-                # Try direct extraction instead
-                print("Initial extraction yielded insufficient content, trying direct extraction...")
-                from .processors import DocumentProcessor
-                process_result = DocumentProcessor.process_document({"file_path": file_path})
-                
-                # Extract all document content
-                content = ""
-                if process_result and "documents" in process_result:
-                    for doc in process_result["documents"]:
-                        content += doc.page_content + "\n\n"
-                    
-                    if content.strip():
-                        result = content
-                    else:
-                        raise ValueError("Could not extract text content from document")
-                else:
-                    # If we got an error in processing, report it
-                    if process_result and "error" in process_result:
-                        raise ValueError(process_result["error"])
-                    else:
-                        raise ValueError("Document processing failed to extract text content")
-            
-            # Validate the extracted content
-            if not result or not result.strip() or len(result) < 10:
-                raise ValueError("The document appears to be empty or contains no extractable text content")
-            
-            print(f"Document processed successfully, extracted {len(result)} characters")
-            
-            # Return success response with processed content
-            preview = result[:500] + "..." if len(result) > 500 else result
-            
+            if not content.strip():
+                raise ValueError("No readable text was extracted from this document.")
+
+            # Create the vector index once, when the document is uploaded.
+            doc_id = str(uuid.uuid4())
+            index_info = agent.index_documents(
+                documents,
+                doc_id=doc_id,
+                source_name=os.path.basename(file.filename),
+            )
+
+            preview = content[:500] + ("..." if len(content) > 500 else "")
             return UploadResponse(
                 status="success",
-                message="File uploaded and processed successfully",
+                message="File uploaded, processed, and indexed successfully",
                 filename=unique_filename,
                 content_preview=preview,
-                content=result  # Full processed content
+                content=content,
+                doc_id=doc_id,
+                chunks_created=index_info["chunks_created"],
             )
-            
         except Exception as e:
-            # Clean up the file if processing fails
             if os.path.exists(file_path):
                 os.remove(file_path)
-            error_message = str(e)
-            print(f"Error processing file: {error_message}")
-            print("Full traceback:")
+            print(f"Error processing/indexing file: {e}")
             print(traceback.format_exc())
-            
-            # Custom error messages for common issues
-            if "openpyxl" in error_message.lower() or "xlrd" in error_message.lower():
-                detail = "Excel processing failed: The server is missing required dependencies. Please ask the administrator to install: pip install openpyxl xlrd"
-            elif ".xls" in file_path.lower() and "excel" in error_message.lower():
-                detail = f"Excel processing failed: {error_message}. The file may be password-protected, corrupted, or in an unsupported format."
-            elif "pandoc" in error_message.lower():
-                detail = "PowerPoint processing failed: Pandoc is required but not installed. Please ask the administrator to install Pandoc from https://pandoc.org/installing.html"
-            elif (".ppt" in file_path.lower() or "powerpoint" in error_message.lower()):
-                detail = f"PowerPoint processing failed: {error_message}. The file may be password-protected, corrupted, or in an unsupported format."
-            else:
-                detail = f"Error processing file: {error_message}"
-                
-            raise HTTPException(
-                status_code=500,
-                detail=detail
-            )
-    
+            raise HTTPException(status_code=500, detail=f"Error processing or indexing file: {e}")
+
     except HTTPException:
         raise
     except Exception as e:
@@ -166,84 +131,35 @@ async def upload_file(file: UploadFile = File(...)):
 
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat(request: QuestionRequest):
-    """Ask a question about the uploaded document"""
+    """Ask a question using semantic retrieval over the uploaded document."""
     try:
-        print(f"Received chat request: {request.question}")
-        print(f"File info available: {request.file_info is not None}")
-        
-        # Validate request
-        if not request.question:
+        if not request.question or not request.question.strip():
             raise HTTPException(status_code=400, detail="Question is required")
-        
-        # If we have file info from the frontend
-        if request.file_info and request.file_info.get("content"):
-            print("Using pre-processed content")
-            content_length = len(request.file_info.get("content", ""))
-            print(f"Content length: {content_length}")
-            
-            content = request.file_info.get("content", "").strip()
-            if not content:
-                raise HTTPException(
-                    status_code=400,
-                    detail="The document content is empty. Please try uploading the file again."
-                )
-            
-            # Log the first 200 characters for debugging
-            content_preview = content[:200].replace('\n', ' ') + '...'
-            print(f"Content preview: {content_preview}")
-            
-            try:
-                # Check if the content is too short to be a proper document
-                if len(content) < 50:
-                    raise ValueError("The document content is too short to process. Please upload a valid document.")
-                
-                answer = agent.run(
-                    question=request.question,
-                    pre_processed_content=content
-                )
-                print("Answer generated successfully using pre-processed content")
-            except Exception as e:
-                print(f"Error processing pre-processed content: {str(e)}")
-                print("Full traceback:")
-                print(traceback.format_exc())
-                raise HTTPException(status_code=500, detail=f"Error processing content: {str(e)}")
+
+        file_info = request.file_info or {}
+        doc_id = file_info.get("doc_id")
+
+        # Compatibility fallback for clients that still send only document text.
+        if doc_id:
+            answer = agent.run(question=request.question, doc_id=doc_id)
+        elif file_info.get("content"):
+            answer = agent.run(
+                question=request.question,
+                pre_processed_content=file_info["content"],
+            )
         else:
-            print("Looking for uploaded file")
-            # Find the most recent file in the upload directory
-            files = [f for f in os.listdir(UPLOAD_DIR) if os.path.isfile(os.path.join(UPLOAD_DIR, f))]
-            if not files:
-                raise HTTPException(status_code=400, detail="No document has been uploaded")
-            
-            # Sort by modification time, newest first
-            latest_file = max(files, key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)))
-            file_path = os.path.join(UPLOAD_DIR, latest_file)
-            print(f"Using file: {latest_file}")
-            
-            try:
-                # Process the question
-                answer = agent.run(
-                    file_path=file_path,
-                    question=request.question
-                )
-                print("Answer generated successfully using file")
-            except Exception as e:
-                print(f"Error processing file: {str(e)}")
-                print("Full traceback:")
-                print(traceback.format_exc())
-                raise HTTPException(status_code=500, detail=f"Error processing file: {str(e)}")
-        
-        return ChatResponse(
-            status="success",
-            answer=answer
-        )
-    
+            raise HTTPException(
+                status_code=400,
+                detail="No indexed document was found. Please upload the document again.",
+            )
+
+        return ChatResponse(status="success", answer=answer)
     except HTTPException:
         raise
     except Exception as e:
-        print(f"Unexpected error in chat endpoint: {str(e)}")
-        print("Full traceback:")
+        print(f"Unexpected error in chat endpoint: {e}")
         print(traceback.format_exc())
-        raise HTTPException(status_code=500, detail=f"Unexpected error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {e}")
 
 
 # Main entrypoint for the application
